@@ -101,7 +101,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_ref }}
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
       - name: Verify release metadata
@@ -145,7 +145,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_ref }}
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
 
@@ -157,7 +157,7 @@ jobs:
       - name: Mint release App token
         id: release-app
         if: vars.RELEASE_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -184,6 +184,15 @@ jobs:
             fi
           else
             gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$RELEASE_SHA" >/dev/null
+          fi
+
+          # API-created tags are not present in this checkout. Fetch the exact
+          # verified tag before packagers resolve the current release locally.
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          fetched_sha="$(tag_commit_sha "$TAG")"
+          if [[ "$fetched_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::Fetched tag ${TAG} points to ${fetched_sha}, not ${RELEASE_SHA}."
+            exit 1
           fi
 
       - name: Extract release notes for this tag
@@ -288,7 +297,7 @@ jobs:
       - name: Mint release App token for tap and Scoop
         id: tap-app
         if: vars.RELEASE_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

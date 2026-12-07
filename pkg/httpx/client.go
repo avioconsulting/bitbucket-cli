@@ -50,6 +50,7 @@ type Client struct {
 	refreshMu       sync.Mutex
 	refreshInFlight *refreshCall
 	requestHook     func(*http.Request)
+	extraHeaders    http.Header
 
 	debug bool
 }
@@ -83,6 +84,10 @@ type Options struct {
 	// RequestHook can apply host-specific defaults after standard headers and
 	// auth are set.
 	RequestHook func(*http.Request)
+
+	// ExtraHeaders are added to every request, after auth and before
+	// RequestHook.
+	ExtraHeaders http.Header
 }
 
 // RetryPolicy defines exponential backoff characteristics for retries.
@@ -101,9 +106,8 @@ type RateLimit struct {
 }
 
 type cacheEntry struct {
-	etag     string
-	body     []byte
-	storedAt time.Time
+	etag string
+	body []byte
 }
 
 // New constructs a Client from options.
@@ -167,8 +171,53 @@ func New(opts Options) (*Client, error) {
 	client.retry = policy
 	client.tokenRefresher = opts.TokenRefresher
 	client.requestHook = opts.RequestHook
+	client.extraHeaders = opts.ExtraHeaders.Clone()
+	client.httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if via[0].Context().Value(noRedirectsKey{}) == true {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		// net/http forwards most headers on a redirect, and keeps even Cookie
+		// for a subdomain or another port of the same host, so extra headers
+		// are dropped whenever the target leaves the configured origin.
+		if client.checkOrigin(req.URL) != nil {
+			for name := range client.extraHeaders {
+				req.Header.Del(name)
+			}
+		}
+		return nil
+	}
 
 	return client, nil
+}
+
+// checkOrigin refuses a URL that does not point at the configured server.
+// Every request carries the stored credentials, so a URL for another host,
+// port, or scheme would hand them to that server (or send them in clear
+// text over http).
+func (c *Client) checkOrigin(u *url.URL) error {
+	if strings.EqualFold(u.Scheme, c.baseURL.Scheme) &&
+		strings.EqualFold(u.Hostname(), c.baseURL.Hostname()) &&
+		effectivePort(u) == effectivePort(c.baseURL) {
+		return nil
+	}
+	return fmt.Errorf("refusing to send credentials to %s; requests go only to %s://%s", strings.TrimPrefix(u.Scheme+"://"+u.Host, ":"), c.baseURL.Scheme, c.baseURL.Host)
+}
+
+// effectivePort returns the URL's port, or the default port of its scheme.
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }
 
 // NewRequest builds an HTTP request relative to the base URL. Body values are
@@ -193,6 +242,14 @@ func (c *Client) NewRequest(ctx context.Context, method, path string, body any) 
 		rel, err = url.Parse(path)
 		if err != nil {
 			return nil, fmt.Errorf("parse request path: %w", err)
+		}
+	}
+
+	// A reference that names its own server, including the protocol-relative
+	// form "//host/path", must point at the configured one.
+	if rel.Scheme != "" || rel.Host != "" {
+		if err := c.checkOrigin(rel); err != nil {
+			return nil, err
 		}
 	}
 
@@ -350,17 +407,62 @@ func isContextError(err error) bool {
 }
 
 func (c *Client) applyRequestHook(req *http.Request) {
+	for name, values := range c.extraHeaders {
+		for _, v := range values {
+			req.Header.Add(name, v)
+		}
+	}
 	if c.requestHook != nil {
 		c.requestHook(req)
 	}
 }
 
+// Response records the last HTTP response received by DoWithResponse. Its body
+// has already been consumed and closed, just as with Do.
+type Response struct {
+	StatusCode int
+	Header     http.Header
+}
+
+type noRedirectsKey struct{}
+
+// WithoutRedirects keeps the original response when an endpoint must not
+// redirect. Cancellation and deadlines of ctx are preserved.
+func WithoutRedirects(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRedirectsKey{}, true)
+}
+
+type noRetriesKey struct{}
+
+// WithoutRetries disables this client's retry loop, including its OAuth
+// refresh and replay on 401, for requests using ctx.
+func WithoutRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRetriesKey{}, true)
+}
+
 // Do executes the HTTP request and decodes the response into v when provided.
 func (c *Client) Do(req *http.Request, v any) error {
+	return c.do(req, v, nil)
+}
+
+// DoWithResponse also returns status and headers, including on HTTP or decoding
+// errors. It uses the same retry, OAuth refresh, and cancellation path as Do.
+// The response is nil if no HTTP response was received.
+func (c *Client) DoWithResponse(req *http.Request, v any) (*Response, error) {
+	var response Response
+	err := c.do(req, v, &response)
+	if response.StatusCode == 0 {
+		return nil, err
+	}
+	return &response, err
+}
+
+func (c *Client) do(req *http.Request, v any, response *Response) error {
 	if req == nil {
 		return fmt.Errorf("request is nil")
 	}
 
+	noRetries := req.Context().Value(noRetriesKey{}) == true
 	attempts := 0
 	tokenRefreshed := false
 	for {
@@ -381,7 +483,7 @@ func (c *Client) Do(req *http.Request, v any) error {
 
 		resp, err := c.httpClient.Do(attemptReq)
 		if err != nil {
-			if !c.shouldRetry(attempts, attemptReq.Method, 0) {
+			if noRetries || !c.shouldRetry(attempts, attemptReq.Method, 0) {
 				if c.debug {
 					fmt.Fprintf(os.Stderr, "<-- network error: %v\n", err)
 				}
@@ -401,6 +503,9 @@ func (c *Client) Do(req *http.Request, v any) error {
 			continue
 		}
 
+		if response != nil {
+			*response = Response{StatusCode: resp.StatusCode, Header: resp.Header.Clone()}
+		}
 		c.updateRateLimit(resp)
 		if err := c.applyAdaptiveThrottle(req.Context()); err != nil {
 			_ = resp.Body.Close()
@@ -419,7 +524,7 @@ func (c *Client) Do(req *http.Request, v any) error {
 			return nil
 		}
 
-		if shouldRetryStatus(resp.StatusCode) {
+		if !noRetries && shouldRetryStatus(resp.StatusCode) {
 			// Read body for retry logic; errors are intentionally ignored as we'll retry anyway
 			bodyBytes, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -443,7 +548,7 @@ func (c *Client) Do(req *http.Request, v any) error {
 			continue
 		}
 
-		if resp.StatusCode == http.StatusUnauthorized && c.tokenRefresher != nil && !tokenRefreshed {
+		if !noRetries && resp.StatusCode == http.StatusUnauthorized && c.tokenRefresher != nil && !tokenRefreshed {
 			_ = resp.Body.Close()
 			if refreshErr := c.refreshCredentials(req.Context(), attemptReq.Header.Get("Authorization")); refreshErr != nil {
 				return fmt.Errorf("refresh token: %w", refreshErr)
@@ -464,9 +569,6 @@ func (c *Client) Do(req *http.Request, v any) error {
 			// Drain and discard response body when caller doesn't need it; errors are intentionally ignored
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if c.enableCache && attemptReq.Method == http.MethodGet {
-				c.storeCache(attemptReq, nil, resp.Header.Get("ETag"))
-			}
 			return nil
 		}
 
@@ -736,6 +838,12 @@ func (c *Client) backoff(ctx context.Context, attempts int, resp *http.Response)
 
 	delay := c.retryDelay(attempts, resp)
 
+	// Waiting past the deadline only turns the real cause into
+	// "context deadline exceeded"; let the caller report the response instead.
+	if deadline, ok := ctx.Deadline(); ok && time.Now().Add(delay).After(deadline) {
+		return false, nil
+	}
+
 	if delay <= 0 {
 		select {
 		case <-ctx.Done():
@@ -774,7 +882,7 @@ func (c *Client) storeCache(req *http.Request, body []byte, etag string) {
 		return
 	}
 	c.cacheMu.Lock()
-	c.cache[c.cacheKey(req)] = &cacheEntry{etag: etag, body: append([]byte(nil), body...), storedAt: time.Now()}
+	c.cache[c.cacheKey(req)] = &cacheEntry{etag: etag, body: append([]byte(nil), body...)}
 	c.cacheMu.Unlock()
 }
 
@@ -923,6 +1031,14 @@ func (c *Client) NewMultipartRequest(ctx context.Context, method, path string, f
 		rel, err = url.Parse(path)
 		if err != nil {
 			return nil, fmt.Errorf("parse request path: %w", err)
+		}
+	}
+
+	// A reference that names its own server, including the protocol-relative
+	// form "//host/path", must point at the configured one.
+	if rel.Scheme != "" || rel.Host != "" {
+		if err := c.checkOrigin(rel); err != nil {
+			return nil, err
 		}
 	}
 

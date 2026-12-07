@@ -15,6 +15,7 @@ This is the master agent instruction file for this repository. Keep repository p
 - `make test` or `go test ./...` runs the full unit test suite.
 - `make fmt` formats the codebase with `go fmt ./...`.
 - `make tidy` syncs module dependencies with `go mod tidy`.
+- `make generate-skill` regenerates `skills/bkt/rules` from command help and syncs the `.claude/` and `.agents/` skill mirrors; run it after any change to command help text. After a hand edit under `skills/bkt/`, run `make sync-skills`.
 - `go run ./cmd/bkt --help` is the quick local smoke test.
 - Windows-native development is supported: the same Make targets run under GNU
   Make with cmd.exe-pinned recipes, and the `build-windows` CI job is the
@@ -42,7 +43,9 @@ This is the master agent instruction file for this repository. Keep repository p
   PR setting `AVIO_VERSION` to `X.Y.Z-avio`; Jenkins publishes stable artifacts,
   tags that commit `vX.Y.Z-avio`, and commits the next minor AVIO snapshot.
   The upstream release rules below govern upstream metadata and unqualified tags.
-- Release from `master` only through `./scripts/release.sh X.Y.Z` and the resulting release PR; do not create manual tags or GitHub releases.
+- Release from `master` only through the `release-request.yml` workflow
+  (`workflow_dispatch` with version `X.Y.Z`) or `./scripts/release.sh X.Y.Z`,
+  and the resulting release PR; do not create manual tags or GitHub releases.
 - A push to `master` updates the AvivSinai marketplace immediately for the `bkt` skill.
 - Keep `CHANGELOG.md` and skill/plugin metadata on one version in the release commit; after the release PR merges, CI validates the merged commit, creates the tag with the release GitHub App, publishes GitHub/Homebrew artifacts, and uses the committed changelog entry as the GitHub release notes. Releases are immutable: a failed publish is fixed with the next patch, never by re-running a tag.
 - `master` is ruleset-protected (PR only, required checks, squash/linear). Never merge past red or pending checks, or push a tag, unless the maintainer declares a crisis.
@@ -66,5 +69,5 @@ This is the master agent instruction file for this repository. Keep repository p
 
 ## Security & Configuration Tips
 
-- Never commit real credentials; the CLI reads tokens from `$XDG_CONFIG_HOME/bkt/config.yml`.
+- Never commit real credentials. Tokens live in the OS keychain (or come from `BKT_TOKEN`); `config.yml` in the bkt config directory holds host metadata only.
 - Use environment overrides such as `BKT_CONFIG_DIR` for sandbox testing without touching primary config.

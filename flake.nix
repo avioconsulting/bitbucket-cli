@@ -11,13 +11,13 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         # Kept in sync with the released version by scripts/release.sh.
-        version = "dev";
+        version = "0.42.1";
 
         bkt = pkgs.buildGoModule {
           pname = "bkt";
           inherit version;
           src = ./.;
-          vendorHash = "sha256-S8g9UK8rjTBj9C99LHv+WnH3tRu/nJjP0xNBRuGmrZQ=";
+          vendorHash = "sha256-HoeLRxUI+3wbsfetjJPQP4HorEQiPzEKaCSeDrMNfWY=";
 
           subPackages = [ "cmd/bkt" ];
 
