@@ -33,3 +33,7 @@ e49525476b6c9f5f7e3f08abd7bbda71d1883b68:promptcode_bitbucket-cli-full.md:generi
 73bd598c81f88bc835b0a9acedb2c2d904ca2bc3:pkg/cmd/pr/tasks_inline_oauth_test.go:credentials-go:26
 73bd598c81f88bc835b0a9acedb2c2d904ca2bc3:pkg/cmd/pr/tasks_inline_oauth_test.go:credentials-go:27
 73bd598c81f88bc835b0a9acedb2c2d904ca2bc3:pkg/cmd/pr/tasks_inline_oauth_test.go:credentials-go:28
+
+# Historical AVIO installer: environment variable expansion and an awk lookup key.
+58c9cdf00de6b5c6e46f1548de45a8791cc04add:scripts/install/bkt.sh:credentials-shell:37
+58c9cdf00de6b5c6e46f1548de45a8791cc04add:scripts/install/bkt.sh:credentials-shell:60
