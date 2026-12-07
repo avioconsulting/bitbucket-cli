@@ -78,6 +78,7 @@ limitations are noted in each subcommand's help.`,
 	cmd.AddCommand(newReactionCmd(f))
 	cmd.AddCommand(newSuggestionCmd(f))
 	cmd.AddCommand(newChecksCmd(f))
+	cmd.AddCommand(newMergeabilityCmd(f))
 	cmd.AddCommand(newPublishCmd(f))
 
 	return cmd
@@ -186,42 +187,42 @@ func runList(cmd *cobra.Command, f *cmdutil.Factory, opts *listOptions) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
 		defer cancel()
 
-		var prs []bbdc.PullRequest
-		if opts.Reviewer {
-			if host.Username == "" {
-				return fmt.Errorf("--reviewer requires a username; bearer-only logins must re-authenticate with --username or use the dashboard endpoint (omit --project and --repo)")
+		var me *bbdc.User
+		if opts.Mine || opts.Reviewer {
+			flag := "--mine"
+			if opts.Reviewer {
+				flag = "--reviewer"
 			}
-			// Apply the REVIEWER participant filter upstream (before the limit)
+			if host.Username == "" {
+				return fmt.Errorf("%s requires a username; bearer-only logins must re-authenticate with --username or use the dashboard endpoint (omit --project and --repo)", flag)
+			}
+			// The stored username may be a slug, login name, or email; the
+			// participant filter and author matching need the canonical user.
+			me, err = client.ResolveUser(ctx, host.Username)
+			if err != nil {
+				return fmt.Errorf("resolve current Bitbucket user %q: %w", host.Username, err)
+			}
+		}
+
+		var prs []bbdc.PullRequest
+		if opts.Reviewer || opts.Mine {
+			role := "AUTHOR"
+			if opts.Reviewer {
+				role = "REVIEWER"
+			}
+			// Apply the participant filter upstream (before the limit)
 			// rather than filtering a limited page client-side.
 			prs, err = client.ListPullRequestsWithOptions(ctx, projectKey, repoSlug, bbdc.RepoPullRequestsOptions{
 				State:    opts.State,
-				Role:     "REVIEWER",
-				Username: host.Username,
+				Role:     role,
+				Username: me.Name,
 				Limit:    opts.Limit,
 			})
-			if err != nil {
-				return err
-			}
 		} else {
 			prs, err = client.ListPullRequests(ctx, projectKey, repoSlug, opts.State, opts.Limit)
-			if err != nil {
-				return err
-			}
-
-			if opts.Mine {
-				if host.Username == "" {
-					return fmt.Errorf("--mine requires a username; bearer-only logins must re-authenticate with --username or use the dashboard endpoint (omit --project and --repo)")
-				}
-				filtered := prs[:0]
-				current := strings.ToLower(host.Username)
-				for _, pr := range prs {
-					author := strings.ToLower(cmdutil.FirstNonEmpty(pr.Author.User.Name, pr.Author.User.Slug))
-					if author == current {
-						filtered = append(filtered, pr)
-					}
-				}
-				prs = filtered
-			}
+		}
+		if err != nil {
+			return err
 		}
 
 		payload := map[string]any{
@@ -705,6 +706,17 @@ func runView(cmd *cobra.Command, f *cmdutil.Factory, opts *viewOptions) error {
 					return err
 				}
 			}
+
+			if len(pr.Reviewers) > 0 {
+				if _, err := fmt.Fprintln(ios.Out, "\nReviewers:"); err != nil {
+					return err
+				}
+				for _, reviewer := range pr.Reviewers {
+					if _, err := fmt.Fprintf(ios.Out, "  %s\n", cmdutil.FirstNonEmpty(reviewer.Display, reviewer.Username)); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		})
 
@@ -1033,7 +1045,7 @@ via the --draft flag.`,
   bkt pr create --title "Add OAuth2 support" --description "Implements RFC 6749"
 
   # Create with reviewers and close source branch on merge
-  bkt pr create -t "Fix login bug" --reviewer alice --reviewer bob --close-source
+  bkt pr create --title "Fix login bug" --reviewer alice --reviewer bob --close-source
 
   # Create a draft pull request
   bkt pr create --title "WIP: new feature" --draft
@@ -1226,6 +1238,14 @@ func runCreate(cmd *cobra.Command, f *cmdutil.Factory, opts *createOptions) erro
 }
 
 func applyCreateDefaults(ctx context.Context, opts *createOptions, host *config.Host) error {
+	// Commits for the default title come from the branch the user named with
+	// --source when git can resolve it locally, otherwise from HEAD.
+	titleRef := "HEAD"
+	if src := strings.TrimSpace(opts.Source); src != "" {
+		if _, err := runGitOutput(ctx, "rev-parse", "--verify", "--quiet", src+"^{commit}"); err == nil {
+			titleRef = src
+		}
+	}
 	if strings.TrimSpace(opts.Source) == "" {
 		source, err := currentGitBranch(ctx)
 		if err != nil {
@@ -1252,7 +1272,7 @@ func applyCreateDefaults(ctx context.Context, opts *createOptions, host *config.
 				remoteName = rn
 			}
 		}
-		title, err := defaultGitPRTitle(ctx, opts.Target, remoteName)
+		title, err := defaultGitPRTitle(ctx, opts.Target, remoteName, titleRef)
 		if err != nil {
 			return fmt.Errorf("could not determine default --title from git history; pass --title explicitly: %w", err)
 		}
@@ -1301,18 +1321,18 @@ func defaultGitTargetBranch(ctx context.Context, host *config.Host) (branch stri
 	return branch, remoteName, nil
 }
 
-func defaultGitPRTitle(ctx context.Context, targetBranch, remoteName string) (string, error) {
+func defaultGitPRTitle(ctx context.Context, targetBranch, remoteName, sourceRef string) (string, error) {
 	baseRef, err := resolveGitBaseRef(ctx, targetBranch, remoteName)
 	if err != nil {
 		return "", err
 	}
 
-	mergeBase, err := runGitOutput(ctx, "merge-base", "HEAD", baseRef)
+	mergeBase, err := runGitOutput(ctx, "merge-base", sourceRef, baseRef)
 	if err != nil {
 		return "", err
 	}
 
-	out, err := runGitOutput(ctx, "log", "--reverse", "--format=%s", fmt.Sprintf("%s..HEAD", strings.TrimSpace(mergeBase)))
+	out, err := runGitOutput(ctx, "log", "--reverse", "--format=%s", fmt.Sprintf("%s..%s", strings.TrimSpace(mergeBase), sourceRef))
 	if err != nil {
 		return "", err
 	}
@@ -2836,15 +2856,69 @@ func runReopen(cmd *cobra.Command, f *cmdutil.Factory, id int, opts *reopenOptio
 	}
 }
 
+type commentAnchorOptions struct {
+	File      string
+	FromLine  int
+	ToLine    int
+	StartLine int
+}
+
+func (opts *commentAnchorOptions) registerFlags(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&opts.File, "file", "", "File path in the diff (requires --from-line or --to-line)")
+	cmd.Flags().IntVar(&opts.FromLine, "from-line", 0, "Line in the old file (removed/source side)")
+	cmd.Flags().IntVar(&opts.ToLine, "to-line", 0, "Line in the new file (added/destination side)")
+	cmd.Flags().IntVar(&opts.StartLine, "start-line", 0, "First line of a multi-line range on the same side; --from-line or --to-line is the last line (Data Center 9.2+)")
+}
+
+func (opts *commentAnchorOptions) validate(cmd *cobra.Command) error {
+	opts.File = strings.TrimSpace(opts.File)
+	fileFlagChanged := cmd.Flags().Changed("file")
+	hasFile := opts.File != ""
+	hasFromLine := cmd.Flags().Changed("from-line")
+	hasToLine := cmd.Flags().Changed("to-line")
+	hasStartLine := cmd.Flags().Changed("start-line")
+	hasInline := hasFile || hasFromLine || hasToLine || hasStartLine
+
+	if fileFlagChanged && !hasFile {
+		return fmt.Errorf("--file value must not be blank")
+	}
+	if (hasFromLine || hasToLine) && !hasFile {
+		return fmt.Errorf("--file is required when --from-line or --to-line is specified")
+	}
+	if hasFile && !hasFromLine && !hasToLine {
+		return fmt.Errorf("--file must be used with either --from-line or --to-line (file-level comments not yet supported)")
+	}
+	if hasFromLine && hasToLine {
+		return fmt.Errorf("--from-line and --to-line are mutually exclusive")
+	}
+	if hasStartLine && !hasFromLine && !hasToLine {
+		return fmt.Errorf("--start-line requires --from-line or --to-line as the last line of the range")
+	}
+	if cmd.Flags().Changed("parent") && hasInline {
+		return fmt.Errorf("--parent cannot be combined with inline comment flags (--file, --from-line, --to-line, --start-line)")
+	}
+	if hasFromLine && opts.FromLine <= 0 {
+		return fmt.Errorf("--from-line must be a positive integer")
+	}
+	if hasToLine && opts.ToLine <= 0 {
+		return fmt.Errorf("--to-line must be a positive integer")
+	}
+	if hasStartLine && opts.StartLine <= 0 {
+		return fmt.Errorf("--start-line must be a positive integer")
+	}
+	if hasStartLine && opts.StartLine >= max(opts.FromLine, opts.ToLine) {
+		return fmt.Errorf("--start-line must be before the last line of the range")
+	}
+	return nil
+}
+
 type commentOptions struct {
+	commentAnchorOptions
 	Workspace string
 	Project   string
 	Repo      string
 	Text      string
 	ParentID  int
-	File      string
-	FromLine  int
-	ToLine    int
 	Pending   bool
 }
 
@@ -2855,8 +2929,10 @@ func newCommentCmd(f *cmdutil.Factory) *cobra.Command {
 		Short: "Comment on a pull request",
 		Long: `Add a comment to a pull request. Comments can be general (activity-level),
 threaded replies (via --parent), or inline on a specific file and line in the
-diff (via --file with --from-line or --to-line). Use --pending to create a
-draft review comment that is not visible until submitted.
+diff (via --file with --from-line or --to-line). Add --start-line to cover a
+range of lines on the same side of the diff; --from-line or --to-line is then
+the last line of the range. Data Center needs 9.2 or later for ranges. Use
+--pending to create a draft review comment that is not visible until submitted.
 
 Works on both Data Center and Cloud.`,
 		Example: `  # Add a general comment
@@ -2867,6 +2943,9 @@ Works on both Data Center and Cloud.`,
 
   # Add an inline comment on a specific line in the new file
   bkt pr comment 42 --text "Nit: rename this variable" --file src/main.go --to-line 55
+
+  # Add an inline comment on lines 50-55 of the new file
+  bkt pr comment 42 --text "Extract this block" --file src/main.go --start-line 50 --to-line 55
 
   # Add a pending (draft) inline comment
   bkt pr comment 42 --text "Consider error handling here" --file api.go --to-line 30 --pending`,
@@ -2880,33 +2959,8 @@ Works on both Data Center and Cloud.`,
 				return fmt.Errorf("--parent must be a positive comment ID")
 			}
 
-			opts.File = strings.TrimSpace(opts.File)
-			fileFlagChanged := cmd.Flags().Changed("file")
-			hasFile := opts.File != ""
-			hasFromLine := cmd.Flags().Changed("from-line")
-			hasToLine := cmd.Flags().Changed("to-line")
-			hasInline := hasFile || hasFromLine || hasToLine
-
-			if fileFlagChanged && !hasFile {
-				return fmt.Errorf("--file value must not be blank")
-			}
-			if (hasFromLine || hasToLine) && !hasFile {
-				return fmt.Errorf("--file is required when --from-line or --to-line is specified")
-			}
-			if hasFile && !hasFromLine && !hasToLine {
-				return fmt.Errorf("--file must be used with either --from-line or --to-line (file-level comments not yet supported)")
-			}
-			if hasFromLine && hasToLine {
-				return fmt.Errorf("--from-line and --to-line are mutually exclusive")
-			}
-			if cmd.Flags().Changed("parent") && hasInline {
-				return fmt.Errorf("--parent cannot be combined with inline comment flags (--file, --from-line, --to-line)")
-			}
-			if hasFromLine && opts.FromLine <= 0 {
-				return fmt.Errorf("--from-line must be a positive integer")
-			}
-			if hasToLine && opts.ToLine <= 0 {
-				return fmt.Errorf("--to-line must be a positive integer")
+			if err := opts.validate(cmd); err != nil {
+				return err
 			}
 
 			return runComment(cmd, f, id, opts)
@@ -2918,9 +2972,7 @@ Works on both Data Center and Cloud.`,
 	cmd.Flags().StringVar(&opts.Repo, "repo", "", "Repository slug override")
 	cmd.Flags().StringVar(&opts.Text, "text", "", "Comment text")
 	cmd.Flags().IntVar(&opts.ParentID, "parent", 0, "Parent comment ID for threaded replies")
-	cmd.Flags().StringVar(&opts.File, "file", "", "File path in the diff (requires --from-line or --to-line)")
-	cmd.Flags().IntVar(&opts.FromLine, "from-line", 0, "Line in the old file (removed/source side)")
-	cmd.Flags().IntVar(&opts.ToLine, "to-line", 0, "Line in the new file (added/destination side)")
+	opts.registerFlags(cmd)
 	cmd.Flags().BoolVar(&opts.Pending, "pending", false, "Create the comment as pending (draft review feedback)")
 	_ = cmd.MarkFlagRequired("text")
 
@@ -2956,12 +3008,13 @@ func runComment(cmd *cobra.Command, f *cmdutil.Factory, id int, opts *commentOpt
 		defer cancel()
 
 		if err := client.CommentPullRequest(ctx, projectKey, repoSlug, id, bbdc.CommentOptions{
-			Text:     opts.Text,
-			ParentID: opts.ParentID,
-			File:     opts.File,
-			FromLine: opts.FromLine,
-			ToLine:   opts.ToLine,
-			Pending:  opts.Pending,
+			Text:      opts.Text,
+			ParentID:  opts.ParentID,
+			File:      opts.File,
+			FromLine:  opts.FromLine,
+			ToLine:    opts.ToLine,
+			StartLine: opts.StartLine,
+			Pending:   opts.Pending,
 		}); err != nil {
 			return err
 		}
@@ -2991,12 +3044,13 @@ func runComment(cmd *cobra.Command, f *cmdutil.Factory, id int, opts *commentOpt
 		defer cancel()
 
 		if err := client.CommentPullRequest(ctx, workspace, repoSlug, id, bbcloud.CommentOptions{
-			Text:     opts.Text,
-			ParentID: opts.ParentID,
-			File:     opts.File,
-			FromLine: opts.FromLine,
-			ToLine:   opts.ToLine,
-			Pending:  opts.Pending,
+			Text:      opts.Text,
+			ParentID:  opts.ParentID,
+			File:      opts.File,
+			FromLine:  opts.FromLine,
+			ToLine:    opts.ToLine,
+			StartLine: opts.StartLine,
+			Pending:   opts.Pending,
 		}); err != nil {
 			return err
 		}
@@ -3045,7 +3099,7 @@ the source branch's latest commit. On Cloud, the source commit hash from the
 pull request is used.
 
 Exit codes in --wait mode: 0 = all passed, 1 = a build failed,
-8 = timed out with builds still pending.`,
+8 = timed out with builds still pending, 130 = interrupted.`,
 		Example: `  # Show current build status
   bkt pr checks 42
 
@@ -3288,11 +3342,15 @@ func executeStatusCheck(r *checksResult) error {
 			// Check if any builds are still pending
 			timedOutWithPending = !allBuildsComplete(statuses)
 		}
+		// A wait that timed out still reports the last statuses it saw.
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 	} else {
 		statuses, err = r.fetchFunc()
-	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 
 	r.payload["statuses"] = statuses
