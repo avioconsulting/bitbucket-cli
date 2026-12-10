@@ -6,9 +6,14 @@ upstream release metadata. `avio.library` supplies source pinning, tool activati
 artifact handoff, publication and atomic Git finalization. The Go toolchain is
 selected in `Jenkinsfile`, with a local fallback in `scripts/ci-avio.sh`.
 
-The Jenkins job uses shared GitHub App credential `github-avio` and this
-repository's `Jenkinsfile`, accepts GitHub push webhooks, polls `master` every five
-minutes, and pins all hosts to one commit. Each host runs the Go test suite,
+`Admin Tools/bkt` is a Jenkins multibranch pipeline using the shared GitHub App
+credential `github-avio` and this repository's `Jenkinsfile`. It discovers
+branches and same-repository pull requests through GitHub webhooks and an hourly
+scan. A branch with an open PR is represented by its PR job. Orphaned branch and
+PR jobs are retained for one day, with no count limit; cleanup does not abort
+running builds. The Jenkinsfile also polls SCM every five minutes.
+
+Each build pins all hosts to one commit. Each host runs the Go test suite,
 builds and packages. Platform-independent skill/generated-documentation checks run
 once on Linux. Package extraction and executable smoke checks are implementation-time
 validation, not recurring CI stages. macOS uses cgo, the macOS 13 deployment baseline, and the existing ad-hoc
@@ -21,7 +26,10 @@ Makefile's native Windows/cmd.exe recipes, with mise-managed Go 1.26.8 and
 `CGO_ENABLED=0`. Git, Go, Java and Maven remain mise-managed; MSYS2 packages are
 maintained separately with pacman. No WSL or C/C++ compiler is required.
 
-Only the current `master` commit publishes. Feature-branch validation builds
+`Admin Tools/bkt/master` is the publication job. It replaced the original
+Pipeline and its builds #1–7 in the October 30, 2026 multibranch migration.
+Checkout fetches all branch refs so even a validation job can compare its
+commit against `origin/master`. Only the current `master` commit publishes. Feature-branch validation builds
 archive their results without receiving publication credentials. Publication uses
 the Jenkins username/password credential `artifactory-devops`, scoped to that
 stage, as `JFROG_USERNAME` and `JFROG_ACCESS_TOKEN`.
